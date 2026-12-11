@@ -3,19 +3,19 @@
  * Plugin Name: WooCommerce Tax
  * Requires Plugins: woocommerce
  * Plugin URI: https://woocommerce.com/
- * Description: Automated tax calculation for WooCommerce.
+ * Description: Automated sales tax calculation for WooCommerce stores in the United States.
  * Author: WooCommerce
  * Author URI: https://woocommerce.com/
  * Text Domain: woocommerce-services
  * Domain Path: /i18n/languages/
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
- * Version: 3.7.7
+ * Version: 3.7.8
  * Requires Plugins: woocommerce
  * Requires PHP: 7.4
- * Requires at least: 7.0
- * WC requires at least: 11.1
- * WC tested up to: 11.3
+ * Requires at least: 7.1
+ * WC requires at least: 11.2
+ * WC tested up to: 11.4
  *
  * Copyright (c) 2017-2023 Automattic
  *
@@ -706,6 +706,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		public function on_plugins_loaded() {
+			// First, so the schemas row stops being autoloaded even where the plugin stays idle below.
+			WC_Connect_Options::maybe_disable_autoload();
 
 			/**
 			 * Allow third party logic to determine if this plugin should initiate its logic.
@@ -774,7 +776,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			// Prevent presenting users with TOS they've already
 			// accepted in the core WC Setup Wizard or on WP.com.
 			if ( ! $tos_accepted &&
-			( get_option( 'woocommerce_setup_jetpack_opted_in' ) || WC_Connect_Jetpack::is_atomic_site() )
+			( $this->can_accept_tos_from_setup_opt_in() || WC_Connect_Jetpack::is_atomic_site() )
 			) {
 				WC_Connect_Options::update_option( 'tos_accepted', true );
 				delete_option( 'woocommerce_setup_jetpack_opted_in' );
@@ -792,6 +794,12 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 				return;
 			}
 
+			// Below the return: on a store that is not connected (or has a site-only connection), a
+			// saved choice would turn automated taxes on at the owner's first request after connecting.
+			if ( ! $tos_accepted && get_option( 'woocommerce_setup_jetpack_opted_in' ) ) {
+				add_filter( 'woocommerce_tax_settings', array( $this, 'add_automated_taxes_setting_while_opt_in_waits' ) );
+			}
+
 			add_action( 'rest_api_init', array( $this, 'tos_rest_init' ) );
 
 			// The entire plugin should be enabled if dev mode or connected + TOS.
@@ -800,6 +808,80 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 			}
 
 			add_action( 'woocommerce_init', array( $this, 'after_wc_init' ) );
+		}
+
+		/**
+		 * Whether the WooCommerce setup opt-in may be stored as an accepted ToS on this request.
+		 *
+		 * Any shop manager can set the opt-in, and WooCommerce sets it when Jetpack registers the
+		 * site, so only a user who can manage WooCommerce and may accept the terms (the connection
+		 * owner, or any such user in offline mode) turns it into an accepted ToS. Every other
+		 * request leaves it for that user.
+		 *
+		 * This runs on before_woocommerce_init, during init. A user logged in with a cookie, and
+		 * WP-CLI's --user, are set by then. A REST request authenticated with an application
+		 * password or a WooCommerce API key, and an XML-RPC request, still run as user 0 here,
+		 * so they leave the opt-in.
+		 *
+		 * @since 3.7.8
+		 *
+		 * @return bool
+		 */
+		private function can_accept_tos_from_setup_opt_in() {
+			return get_option( 'woocommerce_setup_jetpack_opted_in' )
+				&& current_user_can( 'manage_woocommerce' )
+				&& WC_Connect_Nux::current_user_can_accept_tos();
+		}
+
+		/**
+		 * Let the REST settings API save the automated taxes choice while the setup opt-in waits
+		 * for a user who may accept the terms.
+		 *
+		 * WooCommerce's tax task treats a waiting opt-in as accepted terms, so it offers "Yes
+		 * please" and saves wc_connect_taxes_enabled through the REST settings API. The automated
+		 * taxes setting is normally registered only once the terms are accepted, so without this
+		 * the save is dropped and automated taxes stay off after the owner accepts. Only REST
+		 * requests get the field: the settings page is unchanged, and nothing is sent to the tax
+		 * service until the terms are accepted. Like the integration's own field, it is added
+		 * only for a store in a country get_supported_countries() lists.
+		 *
+		 * @internal
+		 *
+		 * @since 3.7.8
+		 *
+		 * @param mixed $tax_settings Settings of the WooCommerce tax section.
+		 * @return mixed The settings, with the automated taxes field added on a REST request.
+		 */
+		public function add_automated_taxes_setting_while_opt_in_waits( $tax_settings ) {
+			// The integration does not add the field when the TaxJar plugin is active, so neither does this.
+			if ( ! is_array( $tax_settings ) || ! wp_is_rest_endpoint() || class_exists( 'WC_Taxjar' ) ) {
+				return $tax_settings;
+			}
+
+			// Like the integration, only for a store in a country where automated taxes can be turned on.
+			$store_settings = $this->taxjar->get_store_settings();
+			if ( ! $this->taxjar->is_supported_country( $store_settings['country'] ) ) {
+				return $tax_settings;
+			}
+
+			foreach ( $tax_settings as $setting ) {
+				if ( is_array( $setting ) && isset( $setting['id'] ) && WC_Connect_TaxJar_Integration::OPTION_NAME === $setting['id'] ) {
+					return $tax_settings;
+				}
+			}
+
+			$tax_settings[] = array(
+				'title'   => __( 'Automated taxes', 'woocommerce-services' ),
+				'id'      => WC_Connect_TaxJar_Integration::OPTION_NAME,
+				'default' => 'no',
+				'type'    => 'select',
+				'options' => array(
+					'no'  => __( 'Disable automated taxes', 'woocommerce-services' ),
+					'yes' => __( 'Enable automated taxes', 'woocommerce-services' ),
+				),
+			);
+
+			return $tax_settings;
 		}
 
 		public function get_service_schema_defaults( $schema ) {
@@ -1146,9 +1228,8 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function init_live_rates() {
 			$schemas_store = $this->get_service_schemas_store();
-			$schemas       = $schemas_store->get_service_schemas();
 
-			if ( $schemas ) {
+			if ( $schemas_store->has_service_schemas() ) {
 				add_filter( 'woocommerce_shipping_methods', array( $this, 'woocommerce_shipping_methods' ) );
 				add_action( 'woocommerce_load_shipping_methods', array( $this, 'woocommerce_load_shipping_methods' ) );
 				add_filter( 'woocommerce_payment_gateways', array( $this, 'woocommerce_payment_gateways' ) );
@@ -1755,10 +1836,10 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		 */
 		public function schedule_service_schemas_fetch() {
 			$schemas_store     = $this->get_service_schemas_store();
-			$schemas           = $schemas_store->get_service_schemas();
+			$has_schemas       = $schemas_store->has_service_schemas();
 			$last_fetch_result = $schemas_store->get_last_fetch_result_code();
 
-			if ( ! $schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
+			if ( ! $has_schemas && '401' !== $last_fetch_result ) { // Don't retry auth failures wait for next scheduled time.
 				$schemas_store->fetch_service_schemas_from_connect_server();
 			} elseif ( defined( 'WOOCOMMERCE_CONNECT_FREQUENT_FETCH' ) && WOOCOMMERCE_CONNECT_FREQUENT_FETCH ) {
 				$schemas_store->fetch_service_schemas_from_connect_server();
@@ -2228,7 +2309,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_legacy_sites() {
-			return __( 'Hosted services for WooCommerce: automated tax calculation, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
+			return __( 'Hosted services for WooCommerce: automated sales tax calculation for US stores, shipping label printing, and smoother payment setup.', 'woocommerce-services' );
 		}
 
 		private function get_plugin_name_for_new_sites() {
@@ -2236,7 +2317,7 @@ if ( ! class_exists( 'WC_Connect_Loader' ) ) {
 		}
 
 		private function get_plugin_description_for_new_sites() {
-			return __( 'Automated tax calculation for WooCommerce.', 'woocommerce-services' );
+			return __( 'Automated sales tax calculation for WooCommerce stores in the United States.', 'woocommerce-services' );
 		}
 
 		/**
